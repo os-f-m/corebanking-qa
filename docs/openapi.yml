@@ -1,0 +1,629 @@
+openapi: 3.0.3
+info:
+  title: CoreBanking QA Platform API
+  description: |
+    Lightweight, production-style Core Banking API designed for QA automation,
+    CI/CD pipelines, and cross-platform cloud testing.
+
+    ## Authentication
+    All endpoints (except `/auth/login`, `/health`) require a Bearer JWT token.
+
+    ## Test Endpoints
+    When `ENABLE_TEST_ENDPOINTS=true`, the `/test/*` endpoints are available
+    for resetting and seeding the database between test runs.
+
+    ## Error Response Format
+    All errors follow a consistent structure:
+    ```json
+    { "success": false, "error": "Human readable message", "code": "MACHINE_CODE" }
+    ```
+  version: 1.0.0
+  contact:
+    name: CoreBanking QA Team
+    email: qa@corebank.test
+
+servers:
+  - url: http://localhost:4000/api/v1
+    description: Local development
+  - url: http://localhost:4001/api/v1
+    description: Test environment
+
+tags:
+  - name: Auth
+    description: Authentication & session management
+  - name: Customers
+    description: Customer profile management
+  - name: Accounts
+    description: Bank account operations
+  - name: Transactions
+    description: Deposits, withdrawals, transfers
+  - name: Loans
+    description: Loan lifecycle management
+  - name: Audit
+    description: Audit trail & activity logs
+  - name: Notifications
+    description: In-app & simulated notifications
+  - name: Health
+    description: Health checks & metrics
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    SuccessResponse:
+      type: object
+      properties:
+        success: { type: boolean, example: true }
+        data: { type: object }
+
+    ErrorResponse:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        error: { type: string }
+        code: { type: string }
+        requestId: { type: string }
+
+    Pagination:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+        totalPages: { type: integer }
+
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        firstName: { type: string }
+        lastName: { type: string }
+        role: { type: string, enum: [admin, teller, customer, auditor] }
+        status: { type: string, enum: [active, inactive, locked] }
+
+    Customer:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        customerNumber: { type: string, example: 'CUST-000001' }
+        email: { type: string, format: email }
+        firstName: { type: string }
+        lastName: { type: string }
+        fullName: { type: string }
+        kycStatus: { type: string, enum: [pending, in_review, approved, rejected] }
+        address:
+          type: object
+          properties:
+            line1: { type: string }
+            city: { type: string }
+            state: { type: string }
+            postalCode: { type: string }
+            country: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    Account:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        accountNumber: { type: string, example: 'ACC-1000000001' }
+        accountType: { type: string, enum: [savings, current, checking] }
+        status: { type: string, enum: [active, dormant, frozen, closed] }
+        balance: { type: number, format: double }
+        availableBalance: { type: number, format: double }
+        currency: { type: string, example: USD }
+        customerId: { type: string, format: uuid }
+
+    Transaction:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        referenceNumber: { type: string, example: 'TXN-20240101-000001' }
+        type:
+          type: string
+          enum: [deposit, withdrawal, transfer_in, transfer_out, fee, interest, reversal]
+        status: { type: string, enum: [pending, completed, failed, reversed] }
+        amount: { type: number, format: double }
+        balanceBefore: { type: number, format: double }
+        balanceAfter: { type: number, format: double }
+        currency: { type: string }
+        description: { type: string }
+        timestamp: { type: string, format: date-time }
+
+    Loan:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        loanNumber: { type: string, example: 'LOAN-2024-000001' }
+        loanType: { type: string, enum: [personal, home, auto, business, education] }
+        status:
+          type: string
+          enum: [draft, submitted, under_review, approved, rejected, disbursed, active, closed, defaulted]
+        requestedAmount: { type: number }
+        approvedAmount: { type: number }
+        interestRate: { type: number }
+        tenureMonths: { type: integer }
+        emiAmount: { type: number }
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email, example: admin@corebank.test }
+                password: { type: string, example: Admin@1234 }
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          accessToken: { type: string }
+                          refreshToken: { type: string }
+                          expiresIn: { type: string }
+                          user: { $ref: '#/components/schemas/User' }
+        '401': { description: Invalid credentials }
+        '423': { description: Account locked }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Logout
+      responses:
+        '200': { description: Logged out successfully }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Refresh access token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
+      responses:
+        '200': { description: New tokens issued }
+        '401': { description: Invalid refresh token }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Get current user profile
+      responses:
+        '200':
+          description: Current user info
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/User' }
+
+  /customers:
+    get:
+      tags: [Customers]
+      summary: List customers
+      parameters:
+        - in: query
+          name: page
+          schema: { type: integer, default: 1 }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 20 }
+        - in: query
+          name: search
+          schema: { type: string }
+          description: Search by name, email, or customer number
+        - in: query
+          name: kycStatus
+          schema: { type: string, enum: [pending, in_review, approved, rejected] }
+      responses:
+        '200':
+          description: Paginated customer list
+          headers:
+            X-Total-Count: { schema: { type: integer } }
+
+    post:
+      tags: [Customers]
+      summary: Create customer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, firstName, lastName]
+              properties:
+                email: { type: string, format: email }
+                firstName: { type: string }
+                lastName: { type: string }
+                phone: { type: string }
+                dateOfBirth: { type: string, format: date }
+                nationalId: { type: string }
+                addressLine1: { type: string }
+                city: { type: string }
+                state: { type: string }
+                postalCode: { type: string }
+                country: { type: string, default: US }
+      responses:
+        '201': { description: Customer created }
+        '409': { description: Email already exists }
+
+  /customers/{id}:
+    get:
+      tags: [Customers]
+      summary: Get customer by ID
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Customer details }
+        '404': { description: Customer not found }
+
+  /customers/{id}/kyc:
+    patch:
+      tags: [Customers]
+      summary: Update KYC status
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kycStatus]
+              properties:
+                kycStatus: { type: string, enum: [pending, in_review, approved, rejected] }
+                notes: { type: string }
+      responses:
+        '200': { description: KYC status updated }
+
+  /accounts:
+    get:
+      tags: [Accounts]
+      summary: List accounts
+      responses:
+        '200': { description: Account list }
+
+    post:
+      tags: [Accounts]
+      summary: Open new account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, accountType]
+              properties:
+                customerId: { type: string, format: uuid }
+                accountType: { type: string, enum: [savings, current, checking] }
+                initialDeposit: { type: number, default: 0 }
+                currency: { type: string, default: USD }
+      responses:
+        '201': { description: Account opened }
+        '400': { description: KYC not approved }
+
+  /accounts/{id}/balance:
+    get:
+      tags: [Accounts]
+      summary: Get account balance
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Current balance
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  balance: { type: number }
+                  availableBalance: { type: number }
+                  currency: { type: string }
+                  asOf: { type: string, format: date-time }
+
+  /transactions/deposit:
+    post:
+      tags: [Transactions]
+      summary: Deposit funds
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accountId, amount]
+              properties:
+                accountId: { type: string, format: uuid }
+                amount: { type: number, minimum: 0.01, maximum: 1000000 }
+                description: { type: string }
+                channel: { type: string, enum: [branch, atm, online, mobile, api] }
+      responses:
+        '201': { description: Deposit successful }
+        '400': { description: Account not active or validation error }
+        '403': { description: Unauthorized }
+
+  /transactions/withdraw:
+    post:
+      tags: [Transactions]
+      summary: Withdraw funds
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accountId, amount]
+              properties:
+                accountId: { type: string, format: uuid }
+                amount: { type: number, minimum: 0.01 }
+                description: { type: string }
+      responses:
+        '201': { description: Withdrawal successful }
+        '400':
+          description: Insufficient funds or account not active
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code: { type: string, example: INSUFFICIENT_FUNDS }
+                  availableForWithdrawal: { type: string }
+
+  /transactions/transfer:
+    post:
+      tags: [Transactions]
+      summary: Internal transfer between accounts
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fromAccountId, toAccountId, amount]
+              properties:
+                fromAccountId: { type: string, format: uuid }
+                toAccountId: { type: string, format: uuid }
+                amount: { type: number, minimum: 0.01 }
+                description: { type: string }
+      responses:
+        '201': { description: Transfer successful }
+        '400': { description: Insufficient funds or same account }
+
+  /transactions/{accountId}/history:
+    get:
+      tags: [Transactions]
+      summary: Get transaction history for account
+      parameters:
+        - in: path
+          name: accountId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: page
+          schema: { type: integer, default: 1 }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 20, maximum: 100 }
+        - in: query
+          name: type
+          schema: { type: string, enum: [deposit, withdrawal, transfer_in, transfer_out] }
+        - in: query
+          name: startDate
+          schema: { type: string, format: date }
+        - in: query
+          name: endDate
+          schema: { type: string, format: date }
+      responses:
+        '200': { description: Transaction history }
+
+  /loans/apply:
+    post:
+      tags: [Loans]
+      summary: Apply for a loan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, loanType, requestedAmount, tenureMonths]
+              properties:
+                customerId: { type: string, format: uuid }
+                loanType: { type: string, enum: [personal, home, auto, business, education] }
+                requestedAmount: { type: number, minimum: 1000 }
+                tenureMonths: { type: integer, minimum: 3, maximum: 360 }
+                purpose: { type: string }
+      responses:
+        '201': { description: Loan application submitted }
+
+  /loans/calculate-emi:
+    get:
+      tags: [Loans]
+      summary: Calculate EMI
+      parameters:
+        - in: query
+          name: principal
+          required: true
+          schema: { type: number }
+        - in: query
+          name: annualRate
+          required: true
+          schema: { type: number }
+          description: Annual interest rate as percentage (e.g., 8.5 for 8.5%)
+        - in: query
+          name: tenureMonths
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: EMI calculation result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  monthlyEMI: { type: number }
+                  totalPayable: { type: number }
+                  totalInterest: { type: number }
+
+  /loans/{id}/approve:
+    patch:
+      tags: [Loans]
+      summary: Approve and disburse loan (Admin only)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approvedAmount, accountId]
+              properties:
+                approvedAmount: { type: number }
+                accountId: { type: string, format: uuid }
+                notes: { type: string }
+      responses:
+        '200': { description: Loan approved and disbursed }
+
+  /audit/logs:
+    get:
+      tags: [Audit]
+      summary: Get audit logs (Admin/Auditor only)
+      parameters:
+        - in: query
+          name: page
+          schema: { type: integer }
+        - in: query
+          name: limit
+          schema: { type: integer }
+        - in: query
+          name: severity
+          schema: { type: string, enum: [low, medium, high, critical] }
+        - in: query
+          name: startDate
+          schema: { type: string, format: date }
+        - in: query
+          name: endDate
+          schema: { type: string, format: date }
+      responses:
+        '200': { description: Audit log entries }
+
+  /health:
+    get:
+      tags: [Health]
+      summary: Application health check
+      security: []
+      responses:
+        '200':
+          description: All services healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [healthy, degraded, unhealthy] }
+                  uptime: { type: number }
+                  checks:
+                    type: object
+                    properties:
+                      database:
+                        type: object
+                        properties:
+                          status: { type: string }
+                          latency: { type: number }
+                      redis:
+                        type: object
+                        properties:
+                          status: { type: string }
+                          latency: { type: number }
+        '503': { description: One or more services unhealthy }
+
+  /health/metrics:
+    get:
+      tags: [Health]
+      summary: Prometheus metrics
+      security: []
+      responses:
+        '200':
+          description: Prometheus-format metrics
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /test/reset:
+    post:
+      tags: [Health]
+      summary: Reset and reseed database (test environments only)
+      security: []
+      description: |
+        **Only available when `ENABLE_TEST_ENDPOINTS=true`**.
+        Resets the database to its initial seeded state. Used by test automation
+        to ensure deterministic state before test runs.
+      responses:
+        '200': { description: Database reset and reseeded }
+        '403': { description: Not available in production }
+
+  /test/fixtures:
+    get:
+      tags: [Health]
+      summary: Get test fixture IDs and credentials
+      security: []
+      description: Returns stable UUIDs and test credentials for use in automated tests
+      responses:
+        '200':
+          description: Test fixtures
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  credentials:
+                    type: object
+                  ids:
+                    type: object

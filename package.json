@@ -1,0 +1,32 @@
+{
+  "name": "corebank-qa-platform",
+  "version": "1.0.0",
+  "description": "CoreBanking QA Platform — monorepo root",
+  "private": true,
+  "scripts": {
+    "dev": "docker compose up -d",
+    "dev:logs": "docker compose logs -f backend frontend",
+    "stop": "docker compose down",
+    "reset": "docker compose exec backend npm run db:reset",
+    "seed": "docker compose exec backend npm run db:seed",
+
+    "test": "npm run test:unit && npm run test:api",
+    "test:unit": "cd backend && npm run test:unit",
+    "test:api": "cd backend && npm run test:api",
+    "test:cypress": "cd tests/cypress && npx cypress run",
+    "test:playwright": "cd tests/playwright && npx playwright test",
+    "test:cucumber": "cd tests/cucumber && npx cucumber-js",
+    "test:all": "docker compose -f docker-compose.test.yml up --abort-on-container-exit",
+    "test:smoke": "cd tests/cypress && npx cypress run --spec 'cypress/e2e/auth.cy.ts'",
+
+    "lint": "cd backend && npm run lint && cd ../frontend && npm run lint",
+    "type-check": "cd backend && npm run type-check && cd ../frontend && npm run type-check",
+
+    "setup": "cp .env.example .env && docker compose up -d && sleep 10 && npm run seed",
+    "teardown": "docker compose down -v --remove-orphans"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

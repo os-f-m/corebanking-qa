@@ -1,0 +1,204 @@
+version: '3.9'
+
+# ─── Test Environment Docker Compose ─────────────────────────────────────────
+# Usage: docker compose -f docker-compose.test.yml up --abort-on-container-exit
+# ─────────────────────────────────────────────────────────────────────────────
+
+networks:
+  corebank-test-net:
+    driver: bridge
+
+volumes:
+  postgres_test_data:
+
+services:
+  postgres-test:
+    image: postgres:16-alpine
+    container_name: corebank-postgres-test
+    environment:
+      POSTGRES_DB: corebank_test
+      POSTGRES_USER: corebank_test_user
+      POSTGRES_PASSWORD: corebank_test_pass
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_test_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U corebank_test_user -d corebank_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - corebank-test-net
+    tmpfs:
+      - /var/lib/postgresql/data  # Use RAM for faster tests
+
+  redis-test:
+    image: redis:7-alpine
+    container_name: corebank-redis-test
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - corebank-test-net
+
+  backend-test:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: test
+    container_name: corebank-backend-test
+    environment:
+      NODE_ENV: test
+      PORT: 4000
+      DB_HOST: postgres-test
+      DB_PORT: 5432
+      DB_NAME: corebank_test
+      DB_USER: corebank_test_user
+      DB_PASSWORD: corebank_test_pass
+      REDIS_HOST: redis-test
+      REDIS_PORT: 6379
+      JWT_SECRET: test-jwt-secret-not-for-production
+      JWT_EXPIRES_IN: 1h
+      SEED_TEST_DATA: "true"
+      ENABLE_TEST_ENDPOINTS: "true"
+      LOG_LEVEL: error
+    ports:
+      - "4001:4000"
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+      redis-test:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4000/api/v1/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks:
+      - corebank-test-net
+
+  frontend-test:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: test
+    container_name: corebank-frontend-test
+    environment:
+      VITE_API_URL: http://backend-test:4000
+      VITE_APP_ENV: test
+    ports:
+      - "3001:3000"
+    depends_on:
+      backend-test:
+        condition: service_healthy
+    networks:
+      - corebank-test-net
+
+  # ─── Unit + Integration Tests ─────────────────────────────────
+  backend-unit-tests:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: test
+    container_name: corebank-unit-tests
+    command: npm run test:ci
+    environment:
+      NODE_ENV: test
+      DB_HOST: postgres-test
+      DB_PORT: 5432
+      DB_NAME: corebank_test
+      DB_USER: corebank_test_user
+      DB_PASSWORD: corebank_test_pass
+      REDIS_HOST: redis-test
+      REDIS_PORT: 6379
+      JWT_SECRET: test-jwt-secret
+    volumes:
+      - ./test-results:/app/test-results
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+      redis-test:
+        condition: service_healthy
+    networks:
+      - corebank-test-net
+
+  # ─── Cypress E2E Tests ────────────────────────────────────────
+  cypress:
+    image: cypress/included:13.6.0
+    container_name: corebank-cypress
+    working_dir: /e2e
+    volumes:
+      - ./tests/cypress:/e2e
+      - ./test-results/cypress:/e2e/cypress/videos
+      - ./test-results/screenshots:/e2e/cypress/screenshots
+    environment:
+      CYPRESS_BASE_URL: http://frontend-test:3000
+      CYPRESS_API_URL: http://backend-test:4000
+    depends_on:
+      frontend-test:
+        condition: service_healthy
+    networks:
+      - corebank-test-net
+
+  # ─── Playwright Tests ─────────────────────────────────────────
+  playwright:
+    image: mcr.microsoft.com/playwright:v1.40.0-jammy
+    container_name: corebank-playwright
+    working_dir: /playwright
+    command: npx playwright test --reporter=html
+    volumes:
+      - ./tests/playwright:/playwright
+      - ./test-results/playwright:/playwright/playwright-report
+    environment:
+      BASE_URL: http://frontend-test:3000
+      API_URL: http://backend-test:4000
+    depends_on:
+      frontend-test:
+        condition: service_healthy
+    networks:
+      - corebank-test-net
+
+  # ─── Selenium Grid Hub ────────────────────────────────────────
+  selenium-hub:
+    image: selenium/hub:4.16.0
+    container_name: corebank-selenium-hub
+    ports:
+      - "4444:4444"
+      - "4442:4442"
+      - "4443:4443"
+    networks:
+      - corebank-test-net
+
+  selenium-chrome:
+    image: selenium/node-chrome:4.16.0
+    container_name: corebank-selenium-chrome
+    shm_size: '2gb'
+    environment:
+      SE_EVENT_BUS_HOST: selenium-hub
+      SE_EVENT_BUS_PUBLISH_PORT: 4442
+      SE_EVENT_BUS_SUBSCRIBE_PORT: 4443
+      SE_NODE_MAX_SESSIONS: 3
+    depends_on:
+      - selenium-hub
+    networks:
+      - corebank-test-net
+
+  selenium-firefox:
+    image: selenium/node-firefox:4.16.0
+    container_name: corebank-selenium-firefox
+    shm_size: '2gb'
+    environment:
+      SE_EVENT_BUS_HOST: selenium-hub
+      SE_EVENT_BUS_PUBLISH_PORT: 4442
+      SE_EVENT_BUS_SUBSCRIBE_PORT: 4443
+      SE_NODE_MAX_SESSIONS: 3
+    depends_on:
+      - selenium-hub
+    networks:
+      - corebank-test-net

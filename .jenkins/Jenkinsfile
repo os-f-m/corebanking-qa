@@ -1,0 +1,383 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// CoreBanking QA Platform — Jenkins Pipeline
+// Full CI/CD pipeline with parallel test execution, retries, and reporting
+// ─────────────────────────────────────────────────────────────────────────────
+
+pipeline {
+    agent any
+
+    options {
+        timeout(time: 60, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        ansiColor('xterm')
+    }
+
+    environment {
+        // ─── App config
+        APP_NAME        = 'corebank'
+        DOCKER_REGISTRY = credentials('docker-registry-url')
+        IMAGE_TAG       = "${env.BUILD_NUMBER}-${env.GIT_COMMIT?.take(7) ?: 'local'}"
+
+        // ─── Test config
+        NODE_ENV        = 'test'
+        BASE_URL        = 'http://localhost:3001'
+        API_URL         = 'http://localhost:4001'
+        CYPRESS_BASE_URL = 'http://localhost:3001'
+        CYPRESS_API_URL = 'http://localhost:4001'
+
+        // ─── Reports
+        REPORTS_DIR     = 'reports'
+        SCREENSHOTS_DIR = 'reports/screenshots'
+        VIDEOS_DIR      = 'reports/videos'
+    }
+
+    stages {
+
+        // ─── Stage 1: Checkout ────────────────────────────────────────────
+        stage('Checkout') {
+            steps {
+                checkout scm
+                sh 'git log --oneline -5'
+                sh 'cp .env.example .env'
+            }
+        }
+
+        // ─── Stage 2: Install (parallel) ─────────────────────────────────
+        stage('Install Dependencies') {
+            parallel {
+                stage('Backend Install') {
+                    steps {
+                        dir('backend') {
+                            sh 'npm ci --prefer-offline'
+                        }
+                    }
+                }
+                stage('Frontend Install') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm ci --prefer-offline'
+                        }
+                    }
+                }
+                stage('Cypress Install') {
+                    steps {
+                        dir('tests/cypress') {
+                            sh 'npm ci --prefer-offline'
+                        }
+                    }
+                }
+                stage('Playwright Install') {
+                    steps {
+                        dir('tests/playwright') {
+                            sh '''
+                                npm ci --prefer-offline
+                                npx playwright install --with-deps chromium firefox
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        // ─── Stage 3: Code Quality (parallel) ────────────────────────────
+        stage('Code Quality') {
+            parallel {
+                stage('Backend Lint') {
+                    steps {
+                        dir('backend') {
+                            sh 'npm run lint'
+                            sh 'npm run type-check'
+                        }
+                    }
+                }
+                stage('Frontend Lint') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm run lint'
+                            sh 'npm run type-check'
+                        }
+                    }
+                }
+            }
+        }
+
+        // ─── Stage 4: Unit Tests ──────────────────────────────────────────
+        stage('Unit Tests') {
+            steps {
+                dir('backend') {
+                    sh '''
+                        mkdir -p ${REPORTS_DIR}
+                        npm run test:ci -- \
+                          --reporters=default \
+                          --reporters=jest-junit \
+                          --outputFile=${REPORTS_DIR}/unit-test-results.xml
+                    '''
+                }
+            }
+            post {
+                always {
+                    junit 'backend/reports/unit-test-results.xml'
+                    publishHTML([
+                        allowMissing: false,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'backend/coverage/lcov-report',
+                        reportFiles: 'index.html',
+                        reportName: 'Coverage Report'
+                    ])
+                }
+            }
+        }
+
+        // ─── Stage 5: Build Docker Images ─────────────────────────────────
+        stage('Build Docker Images') {
+            parallel {
+                stage('Build Backend') {
+                    steps {
+                        sh '''
+                            docker build \
+                              --target test \
+                              --tag ${APP_NAME}-backend:${IMAGE_TAG} \
+                              ./backend
+                        '''
+                    }
+                }
+                stage('Build Frontend') {
+                    steps {
+                        sh '''
+                            docker build \
+                              --target test \
+                              --tag ${APP_NAME}-frontend:${IMAGE_TAG} \
+                              ./frontend
+                        '''
+                    }
+                }
+            }
+        }
+
+        // ─── Stage 6: Start Test Environment ──────────────────────────────
+        stage('Start Test Environment') {
+            steps {
+                sh '''
+                    docker compose -f docker-compose.test.yml \
+                      up -d postgres-test redis-test backend-test frontend-test
+
+                    # Wait for services to be healthy
+                    ./scripts/wait-for-services.sh ${API_URL}/api/v1/health 60
+                    echo "✅ Test environment is ready"
+                '''
+            }
+        }
+
+        // ─── Stage 7: API Integration Tests ───────────────────────────────
+        stage('API Integration Tests') {
+            steps {
+                sh '''
+                    mkdir -p ${REPORTS_DIR}/api
+                    docker compose -f docker-compose.test.yml exec -T backend-test \
+                      npm run test:api -- \
+                        --reporters=jest-junit \
+                        --outputFile=/app/${REPORTS_DIR}/api/api-test-results.xml
+                '''
+            }
+            post {
+                always {
+                    junit 'reports/api/api-test-results.xml'
+                }
+            }
+        }
+
+        // ─── Stage 8: E2E Tests (parallel browsers) ───────────────────────
+        stage('E2E Tests') {
+            parallel {
+
+                stage('Cypress — Chrome') {
+                    steps {
+                        sh '''
+                            mkdir -p ${SCREENSHOTS_DIR}/cypress ${VIDEOS_DIR}/cypress
+                            docker compose -f docker-compose.test.yml run --rm \
+                              -e CYPRESS_BASE_URL=${CYPRESS_BASE_URL} \
+                              -e CYPRESS_API_URL=${CYPRESS_API_URL} \
+                              cypress \
+                              npx cypress run \
+                                --browser chrome \
+                                --reporter junit \
+                                --reporter-options "mochaFile=${REPORTS_DIR}/cypress/chrome-results.xml"
+                        '''
+                    }
+                    post {
+                        always {
+                            junit 'reports/cypress/chrome-results.xml'
+                        }
+                        failure {
+                            sh 'ls -la tests/cypress/cypress/screenshots/ || true'
+                        }
+                    }
+                }
+
+                stage('Playwright — Firefox') {
+                    steps {
+                        dir('tests/playwright') {
+                            sh '''
+                                mkdir -p ../../${REPORTS_DIR}/playwright
+                                BASE_URL=${CYPRESS_BASE_URL} \
+                                  npx playwright test \
+                                    --project=firefox \
+                                    --reporter=junit \
+                                    > ../../${REPORTS_DIR}/playwright/firefox-results.xml
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            junit 'reports/playwright/firefox-results.xml'
+                        }
+                    }
+                }
+
+                stage('Playwright — Mobile Chrome') {
+                    steps {
+                        dir('tests/playwright') {
+                            sh '''
+                                mkdir -p ../../${REPORTS_DIR}/playwright
+                                BASE_URL=${CYPRESS_BASE_URL} \
+                                  npx playwright test \
+                                    --project=mobile-chrome \
+                                    --reporter=junit \
+                                    > ../../${REPORTS_DIR}/playwright/mobile-results.xml
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            junit 'reports/playwright/mobile-results.xml'
+                        }
+                    }
+                }
+
+                stage('Cucumber BDD') {
+                    steps {
+                        dir('tests/cucumber') {
+                            sh '''
+                                mkdir -p ../../${REPORTS_DIR}/cucumber
+                                BASE_URL=${CYPRESS_BASE_URL} \
+                                API_URL=${API_URL} \
+                                  npx cucumber-js \
+                                    --profile ci \
+                                    --format junit:../../${REPORTS_DIR}/cucumber/cucumber-results.xml \
+                                    --format json:../../${REPORTS_DIR}/cucumber/cucumber-report.json
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            junit 'reports/cucumber/cucumber-results.xml'
+                        }
+                    }
+                }
+            }
+        }
+
+        // ─── Stage 9: Accessibility Tests ────────────────────────────────
+        stage('Accessibility Tests') {
+            steps {
+                sh '''
+                    mkdir -p ${REPORTS_DIR}/a11y
+                    # Run axe-core accessibility tests via Playwright
+                    cd tests/playwright && \
+                      BASE_URL=${CYPRESS_BASE_URL} \
+                      npx playwright test \
+                        --grep="Accessibility" \
+                        --reporter=json > ../../${REPORTS_DIR}/a11y/a11y-results.json
+                '''
+            }
+        }
+
+        // ─── Stage 10: Build Production Images ───────────────────────────
+        stage('Build Production Images') {
+            when { branch 'main' }
+            parallel {
+                stage('Push Backend') {
+                    steps {
+                        sh '''
+                            docker build \
+                              --target production \
+                              --tag ${DOCKER_REGISTRY}/${APP_NAME}-backend:${IMAGE_TAG} \
+                              --tag ${DOCKER_REGISTRY}/${APP_NAME}-backend:latest \
+                              ./backend
+                            docker push ${DOCKER_REGISTRY}/${APP_NAME}-backend:${IMAGE_TAG}
+                            docker push ${DOCKER_REGISTRY}/${APP_NAME}-backend:latest
+                        '''
+                    }
+                }
+                stage('Push Frontend') {
+                    steps {
+                        sh '''
+                            docker build \
+                              --target production \
+                              --tag ${DOCKER_REGISTRY}/${APP_NAME}-frontend:${IMAGE_TAG} \
+                              --tag ${DOCKER_REGISTRY}/${APP_NAME}-frontend:latest \
+                              ./frontend
+                            docker push ${DOCKER_REGISTRY}/${APP_NAME}-frontend:${IMAGE_TAG}
+                            docker push ${DOCKER_REGISTRY}/${APP_NAME}-frontend:latest
+                        '''
+                    }
+                }
+            }
+        }
+    }
+
+    // ─── Post Actions ──────────────────────────────────────────────────────
+    post {
+        always {
+            // Cleanup test environment
+            sh '''
+                docker compose -f docker-compose.test.yml down -v --remove-orphans || true
+                docker image prune -f || true
+            '''
+
+            // Archive test artifacts
+            archiveArtifacts artifacts: 'reports/**/*', allowEmptyArchive: true
+            archiveArtifacts artifacts: 'tests/cypress/cypress/screenshots/**/*', allowEmptyArchive: true
+            archiveArtifacts artifacts: 'tests/cypress/cypress/videos/**/*', allowEmptyArchive: true
+            archiveArtifacts artifacts: 'tests/playwright/playwright-report/**/*', allowEmptyArchive: true
+
+            // Publish HTML reports
+            publishHTML([
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'tests/playwright/playwright-report',
+                reportFiles: 'index.html',
+                reportName: 'Playwright Report'
+            ])
+
+            // Publish combined test results
+            junit(
+                testResults: 'reports/**/*.xml',
+                allowEmptyResults: true,
+                skipMarkingBuildUnstable: false
+            )
+        }
+
+        success {
+            echo '✅ Pipeline succeeded! All tests passed.'
+            // slackSend(color: 'good', message: "✅ Build ${env.BUILD_NUMBER} passed — ${env.JOB_NAME}")
+        }
+
+        failure {
+            echo '❌ Pipeline failed. Check test reports for details.'
+            // slackSend(color: 'danger', message: "❌ Build ${env.BUILD_NUMBER} failed — ${env.JOB_NAME}")
+            // emailext(
+            //   subject: "Build Failed: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+            //   body: "Check console output at: ${env.BUILD_URL}",
+            //   recipientProviders: [[$class: 'DevelopersRecipientProvider']]
+            // )
+        }
+
+        unstable {
+            echo '⚠️ Pipeline unstable — some tests failed.'
+        }
+    }
+}
